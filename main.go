@@ -5,7 +5,6 @@ import ( // Only the standard library is needed.
 	"bytes"         // Searches byte slices for the PDF signature.
 	"context"       // Carries cancellation and timeouts.
 	"errors"        // Inspects wrapped errors.
-	"flag"          // Parses command line options.
 	"fmt"           // Formats error messages.
 	"hash/fnv"      // Builds short hashes for colliding file names.
 	"html"          // Decodes HTML entities inside links.
@@ -25,7 +24,9 @@ import ( // Only the standard library is needed.
 ) // End of the imports.
 
 const ( // Fixed settings for the program.
-	defaultStartAddress    = "https://manuals.chudov.com/"                                                                                    // First page to visit.
+	startAddress           = "https://manuals.chudov.com/"                                                                                    // First page to visit.
+	outputDirectory        = "PDFs"                                                                                                           // Where PDFs are stored.
+	requestDelay           = 2 * time.Second                                                                                                  // Pause before each request.
 	userAgent              = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" // Requested browser identity.
 	connectTimeout         = 30 * time.Second                                                                                                 // Limit for connecting and for the TLS handshake.
 	responseHeaderTimeout  = 60 * time.Second                                                                                                 // Limit for the server to start answering.
@@ -137,16 +138,14 @@ func (reader stallReader) Read(buffer []byte) (int, error) { // Reads and restar
 } // End of Read.
 
 type application struct { // Holds the state of one run.
-	client          *http.Client      // Shared web client.
-	logger          *slog.Logger      // Console logger.
-	rootAddress     *url.URL          // Boundary of the crawl.
-	outputDirectory string            // Where PDFs are stored.
-	delay           time.Duration     // Pause before each request.
-	seenDocuments   map[string]bool   // Removes duplicate PDF addresses.
-	usedPaths       map[string]string // Detects file names that differ only by case.
-	downloaded      int               // Count of new files.
-	skipped         int               // Count of files already present.
-	failed          []string          // Addresses that could not be processed.
+	client        *http.Client      // Shared web client.
+	logger        *slog.Logger      // Console logger.
+	rootAddress   *url.URL          // Boundary of the crawl.
+	seenDocuments map[string]bool   // Removes duplicate PDF addresses.
+	usedPaths     map[string]string // Detects file names that differ only by case.
+	downloaded    int               // Count of new files.
+	skipped       int               // Count of files already present.
+	failed        []string          // Addresses that could not be processed.
 } // End of application.
 
 func (crawler *application) pause(runContext context.Context, duration time.Duration) error { // Waits unless cancelled.
@@ -159,7 +158,7 @@ func (crawler *application) pause(runContext context.Context, duration time.Dura
 } // End of pause.
 
 func (crawler *application) attemptFetch(runContext context.Context, address string, limit time.Duration, consumer responseConsumer) error { // Makes one request.
-	if problem := crawler.pause(runContext, crawler.delay); problem != nil { // Be gentle with a home DSL server.
+	if problem := crawler.pause(runContext, requestDelay); problem != nil { // Be gentle with a home DSL server.
 		return problem // Stop when cancelled.
 	} // End of the pause.
 	requestContext, cancel := context.WithTimeout(runContext, limit)                             // Enforce the total limit.
@@ -243,7 +242,7 @@ func (crawler *application) localPath(address string) (string, error) { // Maps 
 		return "", problem // Report it.
 	} // End of the parse check.
 	relative := strings.TrimPrefix(parsed.EscapedPath(), crawler.rootAddress.EscapedPath()) // Drop the site prefix.
-	parts := []string{crawler.outputDirectory}                                              // Start inside the output folder.
+	parts := []string{outputDirectory}                                                      // Start inside the output folder.
 	for _, escaped := range strings.Split(relative, "/") {                                  // Check each path segment.
 		segment, problem := url.PathUnescape(escaped)                                                                   // Decode characters such as %20.
 		if problem != nil || segment == "" || segment == "." || segment == ".." || strings.ContainsAny(segment, `/\`) { // Block path escapes.
@@ -341,15 +340,11 @@ func (crawler *application) run(runContext context.Context) error { // Visits fo
 } // End of run.
 
 func main() { // Program entry point.
-	startAddress := flag.String("start", defaultStartAddress, "folder page to start from")           // Optional start page.
-	outputDirectory := flag.String("output", "PDFs", "download folder")                              // Optional output folder.
-	delay := flag.Duration("delay", 2*time.Second, "pause before each request")                      // Optional politeness delay.
-	flag.Parse()                                                                                     // Read the options.
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})) // Log everything to the console.
-	rootAddress, problem := url.Parse(*startAddress)                                                 // Parse the start page.
+	rootAddress, problem := url.Parse(startAddress)                                                  // Parse the start page.
 	if problem != nil || rootAddress.Host == "" || !strings.HasSuffix(rootAddress.Path, "/") {       // It must be a folder address.
-		logger.Error("start must be a full address ending in /", "start", *startAddress) // Explain the mistake.
-		os.Exit(2)                                                                       // Exit for bad usage.
+		logger.Error("start must be a full address ending in /", "start", startAddress) // Explain the mistake.
+		os.Exit(2)                                                                      // Exit for bad settings.
 	} // End of the start check.
 	transport := http.DefaultTransport.(*http.Transport).Clone()                                          // Keep proxy support.
 	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: connectTimeout}).DialContext // Limit connecting.
@@ -364,11 +359,11 @@ func main() { // Program entry point.
 			return nil // Follow it.
 		}, // End of the redirect function.
 	} // End of the client.
-	crawler := &application{client: client, logger: logger, rootAddress: rootAddress, outputDirectory: *outputDirectory, delay: *delay, seenDocuments: map[string]bool{}, usedPaths: map[string]string{}} // Set up the state.
-	runContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)                                                                                                         // Cancel on Ctrl+C.
-	finished := make(chan error, 1)                                                                                                                                                                       // Receives the result.
-	go func() { finished <- crawler.run(runContext) }()                                                                                                                                                   // One worker while main only waits.
-	select {                                                                                                                                                                                              // Wait for the end or a signal.
+	crawler := &application{client: client, logger: logger, rootAddress: rootAddress, seenDocuments: map[string]bool{}, usedPaths: map[string]string{}} // Set up the state.
+	runContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)                                                       // Cancel on Ctrl+C.
+	finished := make(chan error, 1)                                                                                                                     // Receives the result.
+	go func() { finished <- crawler.run(runContext) }()                                                                                                 // One worker while main only waits.
+	select {                                                                                                                                            // Wait for the end or a signal.
 	case problem = <-finished: // The work ended.
 	case <-runContext.Done(): // A stop was requested.
 		logger.Warn("stopping, please wait") // Tell the user.
